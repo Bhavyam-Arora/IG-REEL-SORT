@@ -402,6 +402,13 @@ still points at dev.
    allowed two calls, both only on an explicit click: a per-post lookup at
    `/api/v1/media/<pk>/info/` (a stable REST path with no ids in it) and the
    signed CDN URL that returns.
+   That lookup is the only request the extension builds to Instagram itself,
+   and it stays on purpose: the sorted grid's data has no playable video, so
+   without it a grid reel can't be transcribed. Grid Download (in development,
+   dev build only) may use the same lookup under the same terms: one reel, only
+   when the user clicks that tile's button, never in bulk or ahead of time, and
+   nothing from the reply is kept. Anything else reads only what Instagram has
+   already loaded in the page.
 2. Trigger loading only by scrolling. Keep the 900ms delay.
 3. Match data by shape, not by name.
 4. Sorting and exports never touch any server — they run entirely in the
