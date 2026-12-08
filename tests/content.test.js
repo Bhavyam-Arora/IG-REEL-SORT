@@ -134,10 +134,11 @@ function loadContent(opts) {
         this.type = o && o.type;
       }
     },
-    URL: {
+    // A real URL (content.js parses links with it), plus the blob helpers.
+    URL: Object.assign(class extends URL {}, {
       createObjectURL: (blob) => (files.push({ blob }), "blob:" + files.length),
       revokeObjectURL() {}
-    },
+    }),
     open: (...args) => opened.push(args),
     addEventListener(type, fn) { if (type === "message") listeners.message.push(fn); },
     postMessage() {}
@@ -145,7 +146,7 @@ function loadContent(opts) {
   Object.assign(w, opts.window); // extra page globals a test wants
   w.window = w;
   vm.createContext(w);
-  vm.runInContext(SOURCE, w, { filename: "content.js" });
+  vm.runInContext(opts.source || SOURCE, w, { filename: "content.js" });
 
   const self = vm.runInContext("window", w);
   // The file from the latest download: { name, type, data }.
@@ -1962,4 +1963,433 @@ test("pending sort: a load that is already a sort's reload doesn't take one", ()
   assert.equal(reloads, 0);
   assert.equal(page.job().sortBy, "views");
   assert.ok(page.store.pendingSort, "left alone");
+});
+
+// ---- Transcribe and Download on Instagram's reel pages (REEL_ACTIONS, dev only) ----
+// content.js as the dev build has it. The page world's reel memory is played
+// by the test: it answers each reelMediaRequest from `media`, a moment later,
+// as window.postMessage would. All data is synthetic.
+
+const DEV_SOURCE = SOURCE.replace("var REEL_ACTIONS = false;", "var REEL_ACTIONS = true;");
+const RCDN = "https://scontent-syd2-1.cdninstagram.com/o1/v/";
+const REEL_MEDIA = {
+  code: "RL0001abc", pk: "35", owner: "demo.creator", hasAudio: true, durationSec: 20,
+  dashManifest: "<MPD/>",
+  renditions: [
+    { url: RCDN + "480.mp4", width: 480, height: 854 },
+    { url: RCDN + "720.mp4", width: 720, height: 1280 },
+    { url: RCDN + "360.mp4", width: 360, height: 640 }
+  ]
+};
+// The video at x 100–500, y 50–750 of a 1280×800 window.
+const VIDEO_RECT = { left: 100, top: 50, right: 500, bottom: 750, width: 400, height: 700 };
+const rect = (left, top, right, bottom) => ({ left, top, right, bottom, width: right - left, height: bottom - top });
+
+function reelPage(opts) {
+  opts = opts || {};
+  const posted = [];
+  const fetched = [];
+  const hitboxes = []; // [element, rect]: what elementsFromPoint finds
+  const media = opts.media || { RL0001abc: REEL_MEDIA };
+  let page = null;
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: (n) => ({ cursor: (n.getAttribute && n.getAttribute("data-cursor")) || "auto" }),
+    fetch: async (url) => {
+      fetched.push(url);
+      if (opts.fetchStatus) return { ok: false, status: opts.fetchStatus, headers: { get: () => null } };
+      return { ok: true, status: 200, headers: { get: () => "1000" }, blob: async () => ({ size: 1000 }) };
+    },
+    postMessage: (msg) => {
+      posted.push(msg);
+      if (msg.type === "reelMediaRequest" && page) {
+        Promise.resolve().then(() => page.post({ type: "reelMedia", id: msg.id, code: msg.code, media: media[msg.code] || null }));
+      }
+    }
+  };
+  Object.assign(win, opts.window); // extra page globals a test wants, e.g. matchMedia
+  page = loadContent(Object.assign({ source: DEV_SOURCE, pro: true }, opts, { window: win }));
+  const doc = page.document;
+  if (opts.video !== false) {
+    const video = doc.build(["video", { id: "vid" }]);
+    video.getBoundingClientRect = () => VIDEO_RECT;
+    doc.getElementById("main").appendChild(video);
+    // Instagram's clickable wrapper around the whole video: not a control.
+    const wrapper = doc.build(["div", { role: "button" }]);
+    hitboxes.push([wrapper, VIDEO_RECT], [video, VIDEO_RECT]);
+  }
+  doc.elementsFromPoint = (x, y) =>
+    hitboxes.filter(([, r]) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(([n]) => n);
+  // A control of Instagram's on the video, e.g. the sound button.
+  page.control = (r, attrs) => {
+    const n = doc.build(["div", attrs || { role: "button" }]);
+    n.getBoundingClientRect = () => r;
+    hitboxes.push([n, r]);
+    return n;
+  };
+  page.posted = posted;
+  page.fetched = fetched;
+  page.host = () => doc.querySelector("[data-sortcut-reel]");
+  page.shown = () => !!page.host() && page.host().style.getPropertyValue("display") === "block";
+  page.buttons = () => page.host()._shadowRoot.querySelectorAll("button");
+  // The host is placed by its right edge (the window is 1280 wide).
+  page.at = () => [page.host().style.getPropertyValue("right"), page.host().style.getPropertyValue("top")];
+  page.open = async (path) => {
+    page.go(path);
+    for (let i = 0; i < 4; i++) await settle();
+    page.go(path); // the next tick, with the answer in
+  };
+  return page;
+}
+
+test("reel page: off in the prod build: nothing shown, nothing asked of the page", async () => {
+  const page = reelPage({ source: SOURCE });
+  await page.open("/reel/RL0001abc/");
+  assert.equal(page.host(), null);
+  assert.ok(!page.posted.some((m) => /^ig-sorter-reel$/.test(m.source)), "no reel messages");
+});
+
+test("reel page: Free sees nothing, and the page is told to stop remembering reels", async () => {
+  const page = reelPage({ pro: false });
+  await page.open("/reel/RL0001abc/");
+  assert.equal(page.host(), null);
+  assert.ok(page.posted.some((m) => m.type === "reelActionsOff"));
+  assert.ok(!page.posted.some((m) => m.type === "reelMediaRequest"));
+});
+
+test("reel page: Pro on /reel/ opened directly: two icons stacked at the video's top-right", async () => {
+  const page = reelPage();
+  await page.open("/reel/RL0001abc/");
+  assert.ok(page.shown());
+  // Transcribe on top. Each name is in the button (shown when it opens) and
+  // its label; no hover here (no matchMedia), so it's the tooltip too.
+  assert.deepEqual(page.buttons().map((b) => b.textContent), ["Transcribe", "Download"]);
+  assert.deepEqual(page.buttons().map((b) => b.title), ["Transcribe", "Download"]);
+  assert.deepEqual(page.buttons().map((b) => b.getAttribute("aria-label")), ["Transcribe", "Download"]);
+  assert.deepEqual(page.buttons().map((b) => b.querySelector("svg") !== null), [true, true]);
+  // Right edge 12 px in from the video's (x 488 → 1280 − 488), top 12 px down.
+  assert.deepEqual(page.at(), ["792px", "62px"]);
+  assert.equal(page.buttons()[0].disabled, false);
+});
+
+// The stylesheet inside the buttons' shadow root, and the page's own.
+const reelCss = (page) => page.host()._shadowRoot.querySelector("style").textContent;
+const pageCss = (page) => page.document.getElementById("ig-sorter-style").textContent;
+
+test("reel page: the grid tile buttons' look, exactly, stacked one above the other", async () => {
+  const page = reelPage();
+  await page.open("/reel/RL0001abc/");
+  page.result(posts); // the sorted grid's stylesheet, for comparison
+  const grid = pageCss(page);
+  const reel = reelCss(page);
+  const look = [
+    "width:30px;height:30px;padding:0;margin:0;border:0;border-radius:50%;display:flex;align-items:center;" +
+      "justify-content:center;cursor:pointer;background:rgba(255,255,255,.94);color:#0C0B10;opacity:0;transform:scale(.9);" +
+      "box-shadow:0 2px 8px rgba(0,0,0,.25);transition:opacity .15s ease,transform .12s ease,background .15s ease,color .15s ease;}",
+    "X:not(.is-busy):not(.is-done):not(.is-error):hover{background:var(--ig-btn);color:#fff;transform:scale(1.08);}",
+    "X:focus-visible{outline:3px solid var(--focus);outline-offset:2px;}",
+    "X.is-busy{opacity:1;transform:none;cursor:progress;}",
+    "X.is-done{opacity:1;transform:none;background:var(--ig-btn);color:#fff;}",
+    "X.is-error{opacity:1;transform:none;background:#C42B4B;color:#fff;}",
+    "X.is-busy svg{animation:igs-spin .8s linear infinite;}"
+  ];
+  for (const rule of look) {
+    assert.ok(grid.includes(rule.replace(/^X/, ".igs-tx")), "grid: " + rule);
+    assert.ok(reel.includes(rule.replace(/^X/, ".btn")), "reel: " + rule);
+  }
+  assert.ok(reel.includes(".btn,.btn:focus-visible{opacity:1;transform:none;}"), "always shown, not only on hover");
+  assert.match(reel, /\.bar\{display:flex;flex-direction:column;align-items:flex-end;/);
+  assert.deepEqual(page.buttons().map((b) => b.className.split(" ")[0]), ["btn", "btn"]);
+  assert.equal(page.host().getAttribute("data-sortcut"), "", "the brand tokens reach the buttons");
+});
+
+test("reel page: names stay hidden until hover or focus, and never open without hover", async () => {
+  const page = reelPage();
+  await page.open("/reel/RL0001abc/");
+  const css = reelCss(page);
+  assert.match(css, /\.btn span\{display:block;max-width:0;[^}]*opacity:0/);
+  assert.match(css, /@media \(hover: hover\)\{\.btn:hover span\{max-width:88px;opacity:1/);
+  assert.match(css, /\.btn:focus-visible span\{max-width:88px;opacity:1/);
+  assert.match(css, /@media \(pointer: coarse\)\{\.btn\{min-width:40px;height:40px/);
+});
+
+test("reel page: where there's hover, no browser tooltip on top of the opened name", async () => {
+  const page = reelPage({ window: { matchMedia: (q) => ({ matches: q === "(hover: hover)" }) } });
+  await page.open("/reel/RL0001abc/");
+  assert.deepEqual(page.buttons().map((b) => b.getAttribute("title")), [null, null]);
+  assert.deepEqual(page.buttons().map((b) => b.getAttribute("aria-label")), ["Transcribe", "Download"]);
+
+  const touch = reelPage({ window: { matchMedia: () => ({ matches: false }) } });
+  await touch.open("/reel/RL0001abc/");
+  assert.deepEqual(touch.buttons().map((b) => b.title), ["Transcribe", "Download"]);
+});
+
+test("reel page: a reel with no sound says so in the name, not a tooltip, where there's hover", async () => {
+  const page = reelPage({
+    media: { RL0001abc: Object.assign({}, REEL_MEDIA, { hasAudio: false }) },
+    window: { matchMedia: (q) => ({ matches: q === "(hover: hover)" }) }
+  });
+  await page.open("/reel/RL0001abc/");
+  const tx = page.buttons()[0];
+  assert.equal(tx.disabled, true);
+  assert.equal(tx.textContent, "No sound");
+  assert.equal(tx.getAttribute("aria-label"), "This reel has no sound to transcribe.");
+  assert.equal(tx.getAttribute("title"), null);
+});
+
+test("reel page: never over a control of Instagram's in the corner: moved down until clear", async () => {
+  const page = reelPage();
+  page.control(rect(456, 58, 490, 92)); // e.g. a menu button at the top-right
+  await page.open("/reel/RL0001abc/");
+  assert.deepEqual(page.at(), ["792px", "94px"]);
+});
+
+test("reel page: room is kept for a hovered button's name, so not even a hover covers a control", async () => {
+  const page = reelPage();
+  // Left of the icons (x 458–488): clear of them, under an opened name.
+  page.control(rect(380, 58, 410, 92));
+  await page.open("/reel/RL0001abc/");
+  assert.deepEqual(page.at(), ["792px", "94px"]);
+});
+
+test("reel page: a control found by cursor counts; its inherited cursor inside doesn't", async () => {
+  const page = reelPage();
+  page.control(rect(456, 58, 490, 92), { "data-cursor": "pointer" });
+  await page.open("/reel/RL0001abc/");
+  assert.deepEqual(page.at(), ["792px", "94px"]);
+
+  const inherited = reelPage();
+  const parent = inherited.document.build(["div", { "data-cursor": "pointer" }]);
+  const child = inherited.control(rect(456, 58, 490, 92), { "data-cursor": "pointer" });
+  parent.appendChild(child);
+  await inherited.open("/reel/RL0001abc/");
+  assert.deepEqual(inherited.at(), ["792px", "62px"]);
+});
+
+test("reel page: no free spot on the right edge: left along the top", async () => {
+  const page = reelPage();
+  page.control(rect(440, 50, 500, 750)); // a rail of controls down the right edge
+  await page.open("/reel/RL0001abc/");
+  assert.deepEqual(page.at(), ["840px", "62px"], "the first spot left of the rail");
+});
+
+test("reel page: a control as small as 20 px is found anywhere in the box", async () => {
+  // The points tested are at most 20 px apart, so none fits between them.
+  for (let x = 350; x <= 466; x += 7) {
+    const page = reelPage();
+    page.control(rect(x, 72, x + 20, 92));
+    await page.open("/reel/RL0001abc/");
+    assert.notDeepEqual(page.at(), ["792px", "62px"], "missed a control at x " + x);
+  }
+});
+
+test("reel page: /p/ that is a reel shows the buttons; a photo or carousel (no video data) doesn't", async () => {
+  const reelAtP = reelPage({ media: { RL0001abc: REEL_MEDIA } });
+  await reelAtP.open("/p/RL0001abc/");
+  assert.ok(reelAtP.shown());
+  const photo = reelPage({ media: {} });
+  await photo.open("/p/PH0001abc/");
+  assert.ok(!photo.shown());
+});
+
+test("reel page: has_audio false disables Transcribe; null leaves it on", async () => {
+  const silent = reelPage({ media: { RL0001abc: Object.assign({}, REEL_MEDIA, { hasAudio: false }) } });
+  await silent.open("/reel/RL0001abc/");
+  assert.equal(silent.buttons()[0].disabled, true);
+  assert.equal(silent.buttons()[0].title, "This reel has no sound to transcribe.");
+  assert.equal(silent.buttons()[1].disabled, false);
+  const unknown = reelPage({ media: { RL0001abc: Object.assign({}, REEL_MEDIA, { hasAudio: null }) } });
+  await unknown.open("/reel/RL0001abc/");
+  assert.equal(unknown.buttons()[0].disabled, false);
+});
+
+test("reel page: no video on screen yet: nothing shown until there is one", async () => {
+  const page = reelPage({ video: false });
+  await page.open("/reel/RL0001abc/");
+  assert.ok(!page.shown());
+});
+
+test("reel page: leaving the reel removes the buttons", async () => {
+  const page = reelPage();
+  await page.open("/reel/RL0001abc/");
+  assert.ok(page.shown());
+  page.go("/demo.creator/");
+  assert.equal(page.host(), null);
+});
+
+test("reel page: Download fetches the largest rendition and saves <owner>-<code>.mp4", async () => {
+  const page = reelPage();
+  await page.open("/reel/RL0001abc/");
+  page.buttons()[1].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.deepEqual(page.fetched, [RCDN + "720.mp4"]);
+  assert.equal(page.lastFile().name, "demo.creator-RL0001abc.mp4");
+  assert.equal(page.lastFile().type, "video/mp4");
+  assert.ok(!page.sent.some((m) => m.type === "transcribe"), "nothing goes to Sortcut");
+});
+
+test("reel page: an expired link says so, and nothing is saved", async () => {
+  const page = reelPage({ fetchStatus: 403 });
+  await page.open("/reel/RL0001abc/");
+  page.buttons()[1].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.match(page.document.querySelector(".igs-result-msg").textContent, /expired\. Reload the page/);
+  assert.equal(page.document.querySelectorAll("a").filter((a) => a.download).length, 0);
+});
+
+test("reel page: a rendition off Instagram's CDN is never fetched", async () => {
+  const bad = Object.assign({}, REEL_MEDIA, { renditions: [{ url: "https://evil.test/v.mp4", width: 720, height: 1280 }] });
+  const page = reelPage({ media: { RL0001abc: bad } });
+  await page.open("/reel/RL0001abc/");
+  page.buttons()[1].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.deepEqual(page.fetched, []);
+});
+
+test("reel page: Transcribe sends the page's smallest video and manifest, marked from the reel page", async () => {
+  const page = reelPage({ onMessage: () => ({ ok: true, result: { text: "hi", language: "en", romanised: false, original: null } }) });
+  await page.open("/reel/RL0001abc/");
+  page.buttons()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  const msg = page.sent.find((m) => m.type === "transcribe");
+  assert.equal(msg.from, "reelPage");
+  assert.equal(msg.post.code, "RL0001abc");
+  assert.equal(msg.post.videoUrl, RCDN + "360.mp4");
+  assert.equal(msg.post.dashManifest, "<MPD/>");
+  assert.equal(page.document.querySelector("#igs-result-title").textContent, "Transcript");
+});
+
+test("reel page: Transcribe on a server refusal shows the Upgrade dialog", async () => {
+  const page = reelPage({ onMessage: () => ({ ok: false, needsPro: true, error: "Transcription is part of Sortcut Pro." }) });
+  await page.open("/reel/RL0001abc/");
+  page.buttons()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.ok(page.document.querySelector(".igs-dialog"), "a dialog is open");
+});
+
+// ---- Download on the sorted grid's tiles (REEL_ACTIONS, dev only) ----
+// One lookup (the worker's downloadLink) per click on one tile; none when the
+// grid renders. Pro only. All data synthetic.
+
+const GRID_BIG = "https://scontent-syd2-1.cdninstagram.com/o1/v/R2-720.mp4";
+const plainObj = (x) => JSON.parse(JSON.stringify(x)); // out of the vm's realm
+
+function gridPage(opts) {
+  opts = opts || {};
+  const fetched = [];
+  const page = loadContent(Object.assign({
+    source: DEV_SOURCE,
+    pro: true,
+    onMessage: (msg) => (msg.type === "downloadLink" ? { ok: true, url: GRID_BIG } : undefined),
+    window: {
+      fetch: async (url) => {
+        fetched.push(url);
+        if (opts.fetchStatus) return { ok: false, status: opts.fetchStatus, headers: { get: () => null } };
+        return { ok: true, status: 200, headers: { get: () => "1000" }, blob: async () => ({ size: 1000 }) };
+      }
+    }
+  }, opts));
+  page.fetched = fetched;
+  page.dl = () => page.document.querySelectorAll(".igs-dl");
+  page.asked = () => page.sent.filter((m) => m.type === "downloadLink");
+  return page;
+}
+
+const gridPosts = posts.concat([{ code: "PH1", pk: "9", url: "https://www.instagram.com/p/PH1/", views: null, likes: 1, comments: 0, isVideo: false }]);
+
+test("grid Download: not in the prod build", () => {
+  const page = gridPage({ source: SOURCE });
+  page.result(gridPosts);
+  assert.equal(page.dl().length, 0);
+});
+
+test("grid Download: Free and signed-out see no button", () => {
+  for (const proReply of [{ ok: true, pro: false }, { ok: false, error: "signed out" }]) {
+    const page = gridPage({ proReply });
+    page.result(gridPosts);
+    assert.equal(page.dl().length, 0);
+  }
+});
+
+test("grid Download: Pro gets one on every video tile, and nothing is looked up when the grid renders", async () => {
+  const page = gridPage();
+  page.result(gridPosts);
+  await settle();
+  assert.equal(page.dl().length, 3, "the photo has none");
+  assert.equal(page.asked().length, 0);
+  assert.deepEqual(page.fetched, []);
+  const b = page.dl()[0];
+  assert.equal(b.getAttribute("aria-label"), "Download this reel");
+  assert.equal(b.parentElement.querySelector(".igs-meta").classList.contains("has-dl"), true);
+});
+
+test("grid Download: a click looks up that one reel, then saves its largest video", async () => {
+  const page = gridPage();
+  page.result(gridPosts);
+  page.dl()[1].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.equal(page.asked().length, 1);
+  assert.deepEqual(plainObj(page.asked()[0].post), { code: "R2", pk: "2" });
+  assert.deepEqual(page.fetched, [GRID_BIG]);
+  assert.equal(page.lastFile().name, "demo-R2.mp4");
+  assert.equal(page.lastFile().type, "video/mp4");
+  assert.ok(page.dl()[1].classList.contains("is-done"));
+  assert.ok(!page.sent.some((m) => m.type === "transcribe"), "nothing goes to Sortcut");
+});
+
+test("grid Download: the reel's owner names the file when the data has one", async () => {
+  const page = gridPage();
+  page.result([Object.assign({}, posts[0], { owner: "demo.creator" })]);
+  page.dl()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.equal(page.lastFile().name, "demo.creator-R1.mp4");
+});
+
+test("grid Download: each click is a fresh lookup", async () => {
+  const page = gridPage();
+  page.result(gridPosts);
+  page.dl()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  page.dl()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.equal(page.asked().length, 2);
+});
+
+test("grid Download: the lookup's refusal is shown in a red card, and nothing is fetched", async () => {
+  const page = gridPage({
+    onMessage: (msg) => (msg.type === "downloadLink" ? { ok: false, error: "Instagram is rate limiting. Wait a minute and try again." } : undefined)
+  });
+  page.result(gridPosts);
+  page.dl()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  const card = page.document.querySelector(".igs-result");
+  assert.equal(card.querySelector("h2").textContent, "Couldn't download");
+  assert.equal(card.querySelector(".igs-result-msg").textContent, "Instagram is rate limiting. Wait a minute and try again.");
+  assert.deepEqual(page.fetched, []);
+  assert.ok(page.dl()[0].classList.contains("is-error"));
+});
+
+test("grid Download: a link off Instagram's CDN is never fetched", async () => {
+  const page = gridPage({ onMessage: (msg) => (msg.type === "downloadLink" ? { ok: true, url: "https://evil.test/v.mp4" } : undefined) });
+  page.result(gridPosts);
+  page.dl()[0].click();
+  for (let i = 0; i < 8; i++) await settle();
+  assert.deepEqual(page.fetched, []);
+});
+
+test("grid Download: a plan that lapsed opens Upgrade; signed out opens Sign in, both for download", async () => {
+  const free = gridPage({ onMessage: (msg) => (msg.type === "downloadLink" ? { ok: false, needsPro: true, error: "Download is part of Sortcut Pro." } : undefined) });
+  free.result(gridPosts);
+  free.dl()[0].click();
+  for (let i = 0; i < 4; i++) await settle();
+  assert.equal(free.document.querySelector(".igs-dialog").querySelector("h2").textContent, "Upgrade to download");
+  assert.equal(free.document.querySelector("#igs-dialog-text").textContent, "Download is part of Sortcut Pro.");
+
+  const out = gridPage({ onMessage: (msg) => (msg.type === "downloadLink" ? { ok: false, signedOut: true, error: "You need to be signed in first." } : undefined) });
+  out.result(gridPosts);
+  out.dl()[0].click();
+  for (let i = 0; i < 4; i++) await settle();
+  assert.equal(out.document.querySelector(".igs-dialog").querySelector("h2").textContent, "Sign in to download");
+  assert.deepEqual(out.fetched, []);
 });

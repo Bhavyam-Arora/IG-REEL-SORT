@@ -222,6 +222,23 @@ function smallestRendition(versions) {
   return best;
 }
 
+// The other way round, for grid Download (REEL_ACTIONS, dev only): the
+// sharpest rendition. One without dimensions loses to any that has them.
+function largestRendition(versions) {
+  if (!Array.isArray(versions)) return null;
+  var best = null;
+  var bestPx = -1;
+  versions.forEach(function (v) {
+    if (!v || typeof v.url !== "string") return;
+    var px = v.width && v.height ? v.width * v.height : 0;
+    if (px > bestPx) {
+      bestPx = px;
+      best = v.url;
+    }
+  });
+  return best;
+}
+
 // The CDN hosts manifest.json's host_permissions cover. An audio link on any
 // other host is passed over for the video, never fetched.
 var CDN_HOST_SUFFIXES = [".cdninstagram.com", ".fbcdn.net"];
@@ -289,7 +306,8 @@ function audioTrackOf(manifest) {
 // a plain REST path with no doc_id or query_hash in it, which is the part of
 // rule 1 that actually matters — nothing here breaks when Instagram rotates
 // its GraphQL ids. It rides the user's existing session cookies.
-// { video, audio: { url } | { reason } }.
+// { video, largest, audio: { url } | { reason } }: video (the smallest) is
+// what Transcribe fetches, largest what grid Download saves.
 async function lookupMedia(pk, code) {
   if (!pk) {
     throw new Error("No media id for this post. Re-run the sort and try again.");
@@ -333,12 +351,14 @@ async function lookupMedia(pk, code) {
   var url = smallestRendition(item.video_versions);
 
   if (!url) {
-    throw new Error(
+    var none = new Error(
       "No video track on this post" + (code ? " (" + code + ")" : "") +
       ". Photo posts and carousels can't be transcribed."
     );
+    none.noVideo = true;
+    throw none;
   }
-  return { video: url, audio: audioTrackOf(item.video_dash_manifest) };
+  return { video: url, largest: largestRendition(item.video_versions), audio: audioTrackOf(item.video_dash_manifest) };
 }
 
 // A post that already carries a video link (the grid had one) still asks for
@@ -351,6 +371,44 @@ async function findMedia(post) {
   } catch (e) {
     return { video: post.videoUrl, audio: { reason: "lookup failed" } };
   }
+}
+
+// A reel from Instagram's own reel page (REEL_ACTIONS, dev only): its files
+// come from the data Instagram already loaded in that page, which content.js
+// sends along. Never looked up: rule 1 allows the per-reel lookup only for the
+// sorted grid. The links must be on Instagram's CDN, or nothing is fetched.
+var PAGE_VIDEO_MISSING = "Couldn't find this reel's video in the page. Reload the page and try again.";
+
+// Grid Download (REEL_ACTIONS, dev only): the link to one sorted-grid reel's
+// largest video, for content.js to save. The lookup is the grid exception in
+// CLAUDE.md rule 1: one reel, on this click only. The link is handed back and
+// forgotten; nothing from the reply is stored, cached or logged.
+var DOWNLOAD_NEEDS_PRO = "Download is part of Sortcut Pro.";
+
+async function gridDownloadLink(post) {
+  if (!REEL_ACTIONS) throw new Error("Download isn't available in this version.");
+  if (!post || !post.code) throw new Error("No post data. Re-run the sort and try again.");
+  if (!(await getAuth())) throw signedOutError("You need to be signed in first.");
+  // Download never reaches Sortcut's server, so this is its only Pro check.
+  if (!(await isPro())) throw needsProError(DOWNLOAD_NEEDS_PRO);
+  var media;
+  try {
+    media = await lookupMedia(post.pk, post.code);
+  } catch (e) {
+    if (e && e.noVideo) {
+      throw new Error("No video on this post (" + post.code + "). Photo posts and carousels can't be downloaded.");
+    }
+    throw e;
+  }
+  if (!media.largest || !onAllowedCdn(media.largest)) {
+    throw new Error("Instagram didn't return a video link for this reel. Reload Instagram and try again.");
+  }
+  return media.largest;
+}
+
+function pageMedia(post) {
+  if (typeof post.videoUrl !== "string" || !onAllowedCdn(post.videoUrl)) throw new Error(PAGE_VIDEO_MISSING);
+  return { video: post.videoUrl, audio: audioTrackOf(post.dashManifest) };
 }
 
 // The audio when there is one, else (or if it won't download) the video, as
@@ -486,8 +544,8 @@ function errorText(res) {
 var NEEDS_PRO = "Transcription is part of Sortcut Pro.";
 
 // The page answers this one with its Upgrade dialog rather than a failure card.
-function needsProError() {
-  var err = new Error(NEEDS_PRO);
+function needsProError(message) {
+  var err = new Error(message || NEEDS_PRO);
   err.needsPro = true;
   return err;
 }
@@ -599,8 +657,10 @@ async function waitForJob(jobId, status, tell, t) {
   }
 }
 
-async function run(post, tell, t) {
+// fromPage: the reel came from Instagram's own reel page, not the sorted grid.
+async function run(post, tell, t, fromPage) {
   if (!post || !post.code) throw new Error("No post data. Re-run the sort and try again.");
+  if (fromPage && !REEL_ACTIONS) throw new Error("Transcribe on reel pages isn't available in this version.");
 
   // Signed out: the page shows its own sign-in dialog, and the Google window
   // opens only from that dialog's button (pageSignIn below), never straight
@@ -627,8 +687,13 @@ async function run(post, tell, t) {
   if (job.upload) {
     tell("Downloading reel…");
     var at = Date.now();
-    var media = await findMedia(post);
-    t.lookupMs = Date.now() - at;
+    var media;
+    if (fromPage) {
+      media = pageMedia(post);
+    } else {
+      media = await findMedia(post);
+      t.lookupMs = Date.now() - at;
+    }
     await keepAlive(async function () {
       at = Date.now();
       var buf = await fetchMedia(media, t);
@@ -1227,7 +1292,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     // where the service-worker console shows it, with any detail that doesn't
     // belong in the on-page text.
     var timing = newTiming();
-    var job = run(msg.post, tell, timing).then(function (r) {
+    var job = run(msg.post, tell, timing, msg.from === "reelPage").then(function (r) {
       logTiming(code, timing, "done");
       return r;
     }, function (err) {
@@ -1240,6 +1305,11 @@ chrome.runtime.onMessage.addListener(function (msg, sender, sendResponse) {
     });
     return reply(job, sendResponse, function (r) {
       return { ok: true, result: r };
+    });
+  }
+  if (msg.type === "downloadLink") {
+    return reply(gridDownloadLink(msg.post), sendResponse, function (url) {
+      return { ok: true, url: url };
     });
   }
   // From the page's sign-in dialog. Unlike the popup's signIn it doesn't load

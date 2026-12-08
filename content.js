@@ -2,6 +2,11 @@
 // Injects the page-world scripts, receives results, renders the sorted grid.
 
 (function () {
+  // Transcribe and Download on Instagram's own reel pages (section 9). Off
+  // here, so the prod build runs none of it; `npm run build:dev` turns it on
+  // (as it does lib/config.js's), and `npm run release` refuses it on.
+  var REEL_ACTIONS = false;
+
   // ---------------------------------------------------------------
   // 1. Inject page-world scripts, with the rules
   // ---------------------------------------------------------------
@@ -11,7 +16,7 @@
   // it. So they ride along as JSON on extract.js's own <script> element, which
   // extract.js reads as it runs, before the interceptor exists to see a
   // response. Without them it falls back to its small built-in copy.
-  function injectPageScript(path, rules) {
+  function injectPageScript(path, rules, attrs) {
     var el = document.createElement("script");
     el.src = chrome.runtime.getURL(path);
     if (rules) {
@@ -19,6 +24,7 @@
         el.setAttribute("data-sortcut-rules", JSON.stringify(rules));
       } catch (e) {}
     }
+    for (var a in attrs || {}) el.setAttribute(a, attrs[a]);
     // Dynamically created scripts default to async, which would let them run
     // out of order. The interceptor depends on extract.js already existing,
     // so order must be preserved.
@@ -34,7 +40,9 @@
     if (injected) return;
     injected = true;
     injectPageScript("lib/extract.js", rules);
-    injectPageScript("page/interceptor.js");
+    // The reel memory starts on with the switch, so a reel page's first
+    // responses aren't missed; section 9 turns it off for anyone not on Pro.
+    injectPageScript("page/interceptor.js", null, REEL_ACTIONS ? { "data-sortcut-reel-actions": "on" } : null);
     injectPageScript("page/collector.js");
   }
 
@@ -187,6 +195,27 @@
   // matches an element of Instagram's except the one attribute that dims its
   // grid during a sort. (Not a shadow root: the tests and the popup reach
   // these elements through the page's own DOM.)
+  // The round buttons on the sorted grid's tiles: their whole look, for a
+  // selector, where it sits (place) and when it shows (shown: a selector).
+  // The buttons on Instagram's reel pages (dev only) use it too, so the two
+  // look exactly the same.
+  function tileButtonCss(sel, place, shown) {
+    return [
+      sel + "{" + place + "width:30px;height:30px;padding:0;margin:0;",
+      "border:0;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;",
+      "background:rgba(255,255,255,.94);color:#0C0B10;opacity:0;transform:scale(.9);",
+      "box-shadow:0 2px 8px rgba(0,0,0,.25);",
+      "transition:opacity .15s ease,transform .12s ease,background .15s ease,color .15s ease;}",
+      shown + "," + sel + ":focus-visible{opacity:1;transform:none;}",
+      sel + ":not(.is-busy):not(.is-done):not(.is-error):hover{background:var(--ig-btn);color:#fff;transform:scale(1.08);}",
+      sel + ":focus-visible{outline:3px solid var(--focus);outline-offset:2px;}",
+      sel + ".is-busy{opacity:1;transform:none;cursor:progress;}",
+      sel + ".is-done{opacity:1;transform:none;background:var(--ig-btn);color:#fff;}",
+      sel + ".is-error{opacity:1;transform:none;background:#C42B4B;color:#fff;}",
+      sel + ".is-busy svg{animation:igs-spin .8s linear infinite;}"
+    ];
+  }
+
   var STYLE_ID = "ig-sorter-style";
   var CSS = [
     "[data-sortcut],[data-sortcut] *{box-sizing:border-box;}",
@@ -274,24 +303,19 @@
     ".igs-meta.has-tx{padding-right:46px;}",
     ".igs-stat{display:inline-flex;align-items:center;gap:4px;opacity:.78;}",
     ".igs-stat.is-main{opacity:1;font-size:13px;font-weight:700;}",
-    ".igs-stat svg{display:block;flex:none;}",
-
+    ".igs-stat svg{display:block;flex:none;}"
+  ].concat(
     // Transcribe: shown on hover (and keyboard focus), so 100 tiles don't
     // read as 100 buttons. No backdrop blur anywhere on a tile: it forces a
     // compositing layer per tile, hundreds of them during an all-posts run.
-    ".igs-tx{position:absolute;bottom:8px;right:8px;z-index:3;width:30px;height:30px;padding:0;margin:0;",
-    "border:0;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;",
-    "background:rgba(255,255,255,.94);color:#0C0B10;opacity:0;transform:scale(.9);",
-    "box-shadow:0 2px 8px rgba(0,0,0,.25);",
-    "transition:opacity .15s ease,transform .12s ease,background .15s ease,color .15s ease;}",
-    ".igs-tile:hover .igs-tx,.igs-tx:focus-visible{opacity:1;transform:none;}",
-    ".igs-tx:not(.is-busy):not(.is-done):not(.is-error):hover{background:var(--ig-btn);color:#fff;transform:scale(1.08);}",
-    ".igs-tx:focus-visible{outline:3px solid var(--focus);outline-offset:2px;}",
-    ".igs-tx.is-busy{opacity:1;transform:none;cursor:progress;}",
-    ".igs-tx.is-done{opacity:1;transform:none;background:var(--ig-btn);color:#fff;}",
-    ".igs-tx.is-error{opacity:1;transform:none;background:#C42B4B;color:#fff;}",
-    ".igs-tx.is-busy svg{animation:igs-spin .8s linear infinite;}",
-    "@keyframes igs-spin{to{transform:rotate(360deg);}}",
+    tileButtonCss(".igs-tx", "position:absolute;bottom:8px;right:8px;z-index:3;", ".igs-tile:hover .igs-tx"),
+    ["@keyframes igs-spin{to{transform:rotate(360deg);}}"],
+    // Grid Download (dev only, Pro): the same button, left of Transcribe.
+    tileButtonCss(".igs-dl", "position:absolute;bottom:8px;right:44px;z-index:3;", ".igs-tile:hover .igs-dl"),
+    [
+    ".igs-meta.has-dl{padding-right:82px;}",
+    "@media (hover:none){.igs-dl{opacity:1;transform:none;}}",
+    "@media (prefers-reduced-motion:reduce){.igs-dl{transition:none;}.igs-dl.is-busy svg{animation:none;}}",
 
     // Shared close button: the dialogs and the result cards.
     ".igs-x{position:absolute;top:12px;right:12px;width:30px;height:30px;",
@@ -364,7 +388,7 @@
     ".igs-pill,.igs-modal{animation:none;}.igs-bar.is-open i{animation:none;left:0;width:100%;opacity:.5;}",
     ".igs-tx.is-busy svg{animation:none;}.igs-tx,.igs-tile img,[data-ig-sorter-dim]{transition:none;}",
     ".igs-tile:hover img{transform:none;}}"
-  ].join("");
+  ]).join("");
 
   function ensureStyles() {
     if (document.getElementById(STYLE_ID)) return;
@@ -584,9 +608,10 @@
     go.focus();
   }
 
-  function showSignInDialog(returnFocus, onSignedIn) {
+  // o, optional: { title } for a feature other than transcription.
+  function showSignInDialog(returnFocus, onSignedIn, o) {
     showDialog(returnFocus, {
-      title: "Sign in to transcribe",
+      title: (o && o.title) || "Sign in to transcribe",
       text: "You need to be signed in first.",
       action: "Sign in with Google",
       onAction: function (ui) {
@@ -1038,7 +1063,7 @@
     if (r.original) body.push("", "--- original script ---", "", r.original);
 
     download(
-      profileSlug() + "-" + (p.code || "reel") + ".txt",
+      (p.slug || profileSlug()) + "-" + (p.code || "reel") + ".txt",
       head.concat(body).join("\n") + "\n",
       "text/plain"
     );
@@ -1200,6 +1225,7 @@
 
     // ---- Tiles ----
     var grid = el("div", "igs-grid");
+    var downloadable = []; // { tile, meta, p }: video tiles, for grid Download (dev only)
 
     posts.forEach(function (p, idx) {
       var isFiller = idx >= ranked;
@@ -1256,12 +1282,14 @@
         meta.appendChild(stat(k, p[k], i === 0));
       });
       tile.appendChild(meta);
+      if (REEL_ACTIONS && canTranscribe) downloadable.push({ tile: tile, meta: meta, p: p });
 
       cell.appendChild(tile);
       grid.appendChild(cell);
     });
 
     wrap.appendChild(grid);
+    if (REEL_ACTIONS) addGridDownloads(downloadable);
     return wrap;
   }
 
@@ -2913,4 +2941,572 @@
     }
     return true;
   });
+
+  // ---------------------------------------------------------------
+  // 9. Transcribe and Download on Instagram's reel pages (dev only)
+  // ---------------------------------------------------------------
+  // docs/reel-actions-plan.md. Runs only with REEL_ACTIONS on (the dev
+  // build), and only for Pro: Free and signed-out users see nothing. The
+  // reel's files come from the data Instagram already loaded in the page (the
+  // interceptor's reel memory); nothing here asks Instagram for anything. The
+  // download goes from Instagram's video server straight to the user's disk.
+  // v1: a reel opened at /reel/<code>/ or /p/<code>/ (when the data says
+  // it's a video).
+  var REEL_TICK_MS = 500;
+  var REEL_WAIT_MS = 15000; // how long a reel page keeps asking for its data
+  var REEL_ASK_MS = 1500; // a click's fresh copy of the data, at most this late
+  var REEL_INSET = 12; // px between the buttons and the video's edges
+  var REEL_STEP = 8; // px per move while looking for a free spot
+  var REEL_LABEL_ROOM = 96; // px a hovered button's name needs, kept free too
+  var REEL_PROBE = 20; // px between the points tested for Instagram's controls
+  var REEL_MIN_VIDEO = 120; // px; a smaller video is a preview, not the reel
+  var REEL_MAX_BYTES = 300e6; // a download bigger than this is refused
+  var REEL_CDN = [".cdninstagram.com", ".fbcdn.net"];
+  var REEL_PAGE = /^https:\/\/www\.instagram\.com\/(?:[A-Za-z0-9._]{1,30}\/)?(reels?|p)\/([A-Za-z0-9_-]{5,})\/?(?:[?#]|$)/;
+
+  var reelState = { pro: null, code: null, since: 0, media: null, asks: 0, waiting: {} };
+  var reelUi = null; // { host, bar, tx, dl, code }
+
+  function reelPageCode(href) {
+    var m = REEL_PAGE.exec(String(href || ""));
+    return m ? m[2] : null;
+  }
+
+  function onReelCdn(url) {
+    try {
+      var u = new URL(url);
+      return u.protocol === "https:" && REEL_CDN.some(function (h) {
+        return u.hostname.slice(-h.length) === h;
+      });
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Renditions missing dimensions sort as the largest for Transcribe (never
+  // picked when a measured one exists) and the smallest for Download.
+  function renditionBy(list, pick) {
+    var best = null;
+    (list || []).forEach(function (r) {
+      if (!r || !onReelCdn(r.url)) return;
+      var px = r.width && r.height ? r.width * r.height : null;
+      if (!best) best = { r: r, px: px };
+      else if (pick === "largest" ? px !== null && (best.px === null || px > best.px) : px !== null && (best.px === null || px < best.px)) best = { r: r, px: px };
+    });
+    return best ? best.r.url : null;
+  }
+
+  function reelFileName(m) {
+    var clean = function (s) { return String(s).replace(/[^A-Za-z0-9._-]+/g, "_"); };
+    return (m.owner ? clean(m.owner) : "reel") + "-" + clean(m.code) + ".mp4";
+  }
+
+  // ---- Pro, asked of the worker (which asks Sortcut, cached a minute) ----
+  function reelCheckPro(then) {
+    try {
+      chrome.runtime.sendMessage({ type: "isPro" }, function (res) {
+        var err = chrome.runtime.lastError; // read, so Chrome doesn't log it
+        var pro = !err && !!res && res.ok === true && res.pro === true;
+        if (!pro && reelState.pro !== false) {
+          // Not Pro: the page stops remembering reels and forgets what it had.
+          window.postMessage({ source: "ig-sorter-reel", type: "reelActionsOff" }, "*");
+        }
+        reelState.pro = pro;
+        if (then) then(pro);
+        else reelTick();
+      });
+    } catch (e) {
+      reelState.pro = false;
+    }
+  }
+
+  // ---- The reel's data, from the page's reel memory ----
+  function askReelMedia(code, done) {
+    var id = ++reelState.asks;
+    if (done) {
+      reelState.waiting[id] = done;
+      setTimeout(function () {
+        var cb = reelState.waiting[id];
+        delete reelState.waiting[id];
+        if (cb) cb(null);
+      }, REEL_ASK_MS);
+    }
+    window.postMessage({ source: "ig-sorter-reel", type: "reelMediaRequest", id: id, code: code }, "*");
+  }
+
+  function reelMediaAnswer(d) {
+    var m = d.media;
+    var ok = !!m && typeof m === "object" && m.code === d.code && Array.isArray(m.renditions);
+    var cb = reelState.waiting[d.id];
+    if (cb) {
+      delete reelState.waiting[d.id];
+      cb(ok ? m : null);
+    }
+    if (ok && d.code === reelState.code) {
+      reelState.media = m;
+      reelTick();
+    }
+  }
+
+  // ---- Which video is the reel ----
+  // The largest video on screen, measured by how much of it is visible.
+  function reelVideo() {
+    var vw = window.innerWidth || 0;
+    var vh = window.innerHeight || 0;
+    var best = null;
+    var bestArea = REEL_MIN_VIDEO * REEL_MIN_VIDEO;
+    document.querySelectorAll("video").forEach(function (v) {
+      var r = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+      if (!r) return;
+      var w = Math.min(r.right, vw) - Math.max(r.left, 0);
+      var h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      if (w > 0 && h > 0 && w * h >= bestArea) {
+        best = v;
+        bestArea = w * h;
+      }
+    });
+    return best;
+  }
+
+  // ---- Where the buttons go ----
+  // Top-right of the video, never over one of Instagram's own controls. A
+  // control is anything clickable that is much smaller than the video; the
+  // video's own clickable wrapper doesn't count. Found by what it is, never
+  // by Instagram's class names.
+  function reelClickable(n) {
+    var tag = n && n.tagName;
+    if (!tag) return false;
+    if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || tag === "LABEL") return true;
+    var role = n.getAttribute && n.getAttribute("role");
+    if (role && /^(button|link|menuitem|checkbox|switch|slider|tab)$/.test(role)) return true;
+    // cursor is inherited: only the element that sets it counts, not
+    // everything inside a clickable wrapper.
+    try {
+      if (getComputedStyle(n).cursor !== "pointer") return false;
+      var up = n.parentElement;
+      return !up || getComputedStyle(up).cursor !== "pointer";
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Points at most REEL_PROBE apart across the whole box, edges included, so
+  // no control of Instagram's fits between them.
+  function reelSpotFree(x, y, w, h, video, host) {
+    if (typeof document.elementsFromPoint !== "function") return true;
+    var vr = video.getBoundingClientRect();
+    var big = vr.width * vr.height * 0.4;
+    var cols = Math.max(1, Math.ceil((w - 2) / REEL_PROBE));
+    var rows = Math.max(1, Math.ceil((h - 2) / REEL_PROBE));
+    for (var i = 0; i <= cols; i++) {
+      for (var j = 0; j <= rows; j++) {
+        var hits = document.elementsFromPoint(x + 1 + (w - 2) * i / cols, y + 1 + (h - 2) * j / rows) || [];
+        for (var k = 0; k < hits.length; k++) {
+          var n = hits[k];
+          if (n === host || n === video || !reelClickable(n)) continue;
+          var r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+          if (r && r.width * r.height < big) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // { right, y }: the buttons' right edge and top. The box checked is the
+  // buttons plus room for a hovered button's name, which opens leftwards, so
+  // not even a hover covers a control. Down from the top-right corner, then
+  // left along the top, then just outside the video's right edge; null when
+  // there is no free spot at all.
+  function reelSpot(video, w, h, host) {
+    var v = video.getBoundingClientRect();
+    var vw = window.innerWidth || 0;
+    var vh = window.innerHeight || 0;
+    var room = w + REEL_LABEL_ROOM;
+    var top = Math.max(v.top, 0) + REEL_INSET;
+    var bottom = Math.min(v.bottom, vh) - REEL_INSET - h;
+    var right = Math.min(v.right, vw) - REEL_INSET;
+    var left = Math.max(v.left, 0) + REEL_INSET;
+    var free = function (r, y) { return reelSpotFree(r - room, y, room, h, video, host); };
+    for (var y = top; y <= bottom; y += REEL_STEP) if (free(right, y)) return { right: right, y: y };
+    for (var r = right - REEL_STEP; r - room >= left; r -= REEL_STEP) if (free(r, top)) return { right: r, y: top };
+    var outside = Math.min(v.right, vw) + REEL_STEP + w;
+    if (outside <= vw - 4 && free(outside, top - REEL_INSET)) return { right: outside, y: top - REEL_INSET };
+    return null;
+  }
+
+  // ---- The buttons ----
+  // The sorted grid's tile buttons (tileButtonCss), stacked: Transcribe on
+  // top, Download below. Icons only; a hovered (or keyboard-focused) button
+  // opens to show its name. The only additions to the grid's look are what
+  // opening needs (a pill instead of a circle, and the name), a disabled
+  // state, and bigger targets on touch screens.
+  var REEL_CSS = [
+    ":host{all:initial;}",
+    ".bar{display:flex;flex-direction:column;align-items:flex-end;gap:6px;}",
+    "@keyframes igs-spin{to{transform:rotate(360deg);}}"
+  ].concat(tileButtonCss(".btn", "position:relative;", ".btn"), [
+    ".btn{width:auto;min-width:30px;padding:0 7.5px;border-radius:15px;font:600 12.5px/1 var(--font);white-space:nowrap;}",
+    ".btn svg{display:block;flex:none;}",
+    ".btn span{display:block;max-width:0;overflow:hidden;text-overflow:ellipsis;opacity:0;margin-left:0;",
+    "transition:max-width .18s ease,opacity .12s ease,margin-left .18s ease;}",
+    "@media (hover: hover){.btn:hover span{max-width:88px;opacity:1;margin-left:6px;}}",
+    ".btn:focus-visible span{max-width:88px;opacity:1;margin-left:6px;}",
+    ".btn:disabled:not(.is-busy){opacity:.6;cursor:default;}",
+    ".btn:disabled:not(.is-busy):not(.is-done):not(.is-error):hover{background:rgba(255,255,255,.94);color:#0C0B10;transform:none;}",
+    "@media (pointer: coarse){.btn{min-width:40px;height:40px;padding:0 12.5px;border-radius:20px;}}",
+    "@media (prefers-reduced-motion: reduce){.btn,.btn span{transition:none;}.btn.is-busy svg{animation:none;}}"
+  ]).join("");
+
+  var REEL_TX = "Transcribe";
+  var REEL_DL = "Download";
+  var REEL_NO_SOUND = "This reel has no sound to transcribe.";
+
+  // Where the pointer can hover, the opened name says it all, so there's no
+  // browser tooltip as well; elsewhere (touch screens) the tooltip stays.
+  function reelCanHover() {
+    try {
+      return !!(window.matchMedia && window.matchMedia("(hover: hover)").matches);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function reelButton(icon, label) {
+    var b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn";
+    reelButtonState(b, icon, label, label);
+    return b;
+  }
+
+  // The name in the button (shown when it opens), its label for screen
+  // readers, and the tooltip where there's no hover.
+  function reelButtonLabel(b, text, title) {
+    var span = b.querySelector("span");
+    if (span) span.textContent = text;
+    b.setAttribute("aria-label", title || text);
+    if (reelCanHover()) b.removeAttribute("title");
+    else b.title = title || text;
+  }
+
+  function reelButtonState(b, icon, text, title) {
+    while (b.firstChild) b.removeChild(b.firstChild);
+    b.appendChild(svgIcon(icon, 15, 2.2));
+    b.appendChild(document.createElement("span"));
+    reelButtonLabel(b, text, title);
+    b.classList.toggle("is-busy", icon === "busy");
+    b.classList.toggle("is-done", icon === "done");
+    b.classList.toggle("is-error", icon === "error");
+  }
+
+  function buildReelUi(code) {
+    var host = ours(document.createElement("div"));
+    host.setAttribute("data-sortcut-reel", "");
+    // Placed by its right edge, so a hovered button's name opens leftwards.
+    host.style.cssText = "position:fixed !important;left:auto;right:0;top:0;z-index:2147483646 !important;display:none;";
+    var root = host.attachShadow({ mode: "closed" });
+    var style = document.createElement("style");
+    style.textContent = REEL_CSS;
+    root.appendChild(style);
+    var bar = document.createElement("div");
+    bar.className = "bar";
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Sortcut");
+    var tx = reelButton("idle", REEL_TX);
+    var dl = reelButton("download", REEL_DL);
+    bar.appendChild(tx);
+    bar.appendChild(dl);
+    root.appendChild(bar);
+    // Nothing done on the buttons reaches Instagram's own handlers.
+    ["click", "mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "touchend", "keydown", "keyup", "dblclick"].forEach(function (t) {
+      host.addEventListener(t, function (ev) { ev.stopPropagation(); });
+    });
+    var ui = { host: host, bar: bar, tx: tx, dl: dl, code: code };
+    tx.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      if (!tx.disabled) reelTranscribe(ui);
+    });
+    dl.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      if (!dl.disabled) reelDownload(ui);
+    });
+    document.documentElement.appendChild(host);
+    return ui;
+  }
+
+  function hideReelUi() {
+    if (reelUi) reelUi.host.style.setProperty("display", "none");
+  }
+
+  function dropReelUi() {
+    if (reelUi) reelUi.host.remove();
+    reelUi = null;
+  }
+
+  function showReelUi(video) {
+    if (!reelUi || reelUi.code !== reelState.code) {
+      dropReelUi();
+      reelUi = buildReelUi(reelState.code);
+    }
+    // has_audio false: nothing to transcribe. null is unknown, so it's left on.
+    var silent = reelState.media.hasAudio === false;
+    if (silent && !reelUi.tx.disabled) {
+      reelUi.tx.disabled = true;
+      reelButtonLabel(reelUi.tx, "No sound", REEL_NO_SOUND);
+    }
+    reelUi.host.style.setProperty("display", "block");
+    // Measured once, before anything can be hovered: a hovered button is
+    // wider, and the spot mustn't move under the mouse.
+    if (!reelUi.size) {
+      var r = reelUi.bar.getBoundingClientRect ? reelUi.bar.getBoundingClientRect() : null;
+      // Two 30 px buttons, one above the other, 6 px apart.
+      reelUi.size = r && r.width ? { w: r.width, h: r.height } : { w: 30, h: 66 };
+    }
+    var spot = reelSpot(video, reelUi.size.w, reelUi.size.h, reelUi.host);
+    if (!spot) return hideReelUi();
+    var vw = document.documentElement.clientWidth || window.innerWidth || 0;
+    reelUi.host.style.setProperty("right", Math.round(vw - spot.right) + "px");
+    reelUi.host.style.setProperty("top", Math.round(spot.y) + "px");
+  }
+
+  // Every tick: which reel the address names, whether its data is in, and
+  // where its video is now. Instagram changes pages without loading one, so
+  // the address is watched rather than heard.
+  function reelTick() {
+    var code = reelPageCode(location.href);
+    if (code !== reelState.code) {
+      reelState.code = code;
+      reelState.media = null;
+      reelState.since = Date.now();
+      dropReelUi();
+      if (code) reelCheckPro();
+    }
+    if (!code || reelState.pro !== true) return hideReelUi();
+    if (!reelState.media) {
+      if (Date.now() - reelState.since < REEL_WAIT_MS) askReelMedia(code);
+      return hideReelUi();
+    }
+    var video = reelVideo();
+    if (!video) return hideReelUi();
+    showReelUi(video);
+  }
+
+  // A click works from the freshest copy of the reel's data: Instagram's
+  // links are signed and expire, and a newer response may have replaced them.
+  function freshReelMedia(code, done) {
+    askReelMedia(code, function (m) {
+      done(m || (reelState.code === code ? reelState.media : null));
+    });
+  }
+
+  function reelProblem(title, code, text, returnFocus) {
+    queueResult(function () {
+      openResultCard({
+        title: title,
+        sub: code,
+        bad: true,
+        returnFocus: returnFocus,
+        fill: function (box) { box.appendChild(el("p", "igs-result-msg", text)); }
+      });
+    });
+  }
+
+  // Fetches one signed link Instagram gave (its own page's data, or the grid
+  // lookup's answer) and saves it; done(null) when saved, else done(why).
+  // From Instagram's video server straight to the user's disk.
+  function saveReelVideo(url, name, done) {
+    if (!onReelCdn(url)) return done("Couldn't find this reel's video in the page. Reload the page and try again.");
+    fetch(url, { credentials: "omit" }).then(function (res) {
+      if (res.status === 403 || res.status === 410) {
+        throw new Error("Instagram's video link has expired. Reload the page and try again.");
+      }
+      if (!res.ok) throw new Error("Couldn't download the video (HTTP " + res.status + ").");
+      var declared = parseInt(res.headers.get("content-length") || "", 10);
+      if (isFinite(declared) && declared > REEL_MAX_BYTES) {
+        throw new Error("This video is too big to download here (about " + Math.round(declared / 1e6) + " MB).");
+      }
+      return res.blob();
+    }, function () {
+      throw new Error("Couldn't download the video from Instagram. Check your connection and try again.");
+    }).then(function (blob) {
+      if (!blob || !blob.size) throw new Error("The downloaded video was empty.");
+      download(name, blob, "video/mp4");
+      done(null);
+    }).catch(function (e) {
+      done(e && e.message ? e.message : "Couldn't download the video.");
+    });
+  }
+
+  function reelDownload(ui) {
+    var b = ui.dl;
+    var code = ui.code;
+    b.disabled = true;
+    reelButtonState(b, "busy", "Downloading…");
+    var done = function (ok, text) {
+      b.disabled = false;
+      reelButtonState(b, ok ? "done" : "error", ok ? "Downloaded" : "Failed", text);
+      setTimeout(function () { reelButtonState(b, "download", REEL_DL); }, 4000);
+      if (!ok) reelProblem("Couldn't download", code, text, b);
+    };
+    // Pro is checked again on the click, not just when the buttons appeared.
+    reelCheckPro(function (pro) {
+      if (!pro) {
+        dropReelUi();
+        return;
+      }
+      freshReelMedia(code, function (m) {
+        var url = m && renditionBy(m.renditions, "largest");
+        if (!url) return done(false, "Couldn't find this reel's video in the page. Reload the page and try again.");
+        saveReelVideo(url, reelFileName(m), function (why) {
+          done(!why, why || "Downloaded " + reelFileName(m));
+        });
+      });
+    });
+  }
+
+  function reelTranscribe(ui) {
+    var b = ui.tx;
+    var code = ui.code;
+    b.disabled = true;
+    reelButtonState(b, "busy", "Transcribing…");
+    txStarted(code, "Transcribing…");
+    TX_PROGRESS[code] = function (label) {
+      reelButtonLabel(b, label);
+      txStep(code, label);
+    };
+    var settle = function (icon, text, title) {
+      delete TX_PROGRESS[code];
+      txEnded(code);
+      b.disabled = false;
+      reelButtonState(b, icon, text, title);
+      setTimeout(function () { reelButtonState(b, "idle", REEL_TX); }, 4000);
+    };
+    freshReelMedia(code, function (m) {
+      var p = {
+        code: code,
+        url: "https://www.instagram.com/reel/" + code + "/",
+        createdAt: null,
+        slug: m && m.owner ? String(m.owner).replace(/[^A-Za-z0-9._-]+/g, "_") : "reel"
+      };
+      var fail = function (text) {
+        settle("error", "Failed", text);
+        queueResult(function () { showFailureResult(p, text, b); });
+        saveTranscribeStatus(false, code, text);
+      };
+      var videoUrl = m && renditionBy(m.renditions, "smallest");
+      if (!videoUrl) return fail("Couldn't find this reel's video in the page. Reload the page and try again.");
+      var post = { code: code, pk: m.pk, videoUrl: videoUrl, dashManifest: m.dashManifest || null, hasAudio: m.hasAudio };
+      chrome.runtime.sendMessage({ type: "transcribe", post: post, from: "reelPage" }, function (res) {
+        if (chrome.runtime.lastError || !res) return fail("Extension worker unavailable — reload the extension.");
+        if (!res.ok && (res.signedOut || res.needsPro)) {
+          delete TX_PROGRESS[code];
+          txEnded(code);
+          b.disabled = false;
+          reelButtonState(b, "idle", REEL_TX);
+          if (res.signedOut) showSignInDialog(b, function () { reelTranscribe(ui); });
+          else showProDialog(b);
+          return;
+        }
+        if (!res.ok) return fail(res.error || "Transcription failed.");
+        var r = res.result;
+        settle("done", "Done", "Transcript ready");
+        queueResult(function () { showTranscriptCard(p, r, b); });
+        saveTranscribeStatus(true, code, "Transcript ready (" + languageLabel(r) + ").");
+      });
+    });
+  }
+
+  // ---- Download on the sorted grid's tiles ----
+  // The grid's data has no playable video, so a click asks the worker for
+  // that one reel's link (the grid exception in CLAUDE.md rule 1: one tile,
+  // on its click only, nothing kept), then saves it as above. Drawn only
+  // once the worker says Pro; nothing is looked up when tiles render.
+  var GRID_DL_LABEL = "Download this reel";
+
+  function addGridDownloads(tiles) {
+    if (!tiles.length) return;
+    try {
+      chrome.runtime.sendMessage({ type: "isPro" }, function (res) {
+        if (chrome.runtime.lastError || !res || !res.ok || res.pro !== true) return;
+        tiles.forEach(function (t) {
+          if (t.tile.querySelector(".igs-dl")) return;
+          t.tile.insertBefore(buildGridDownloadButton(t.p), t.meta);
+          t.meta.classList.add("has-dl");
+        });
+      });
+    } catch (e) {}
+  }
+
+  function buildGridDownloadButton(p) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "igs-dl";
+    btn.title = GRID_DL_LABEL;
+    btn.setAttribute("aria-label", GRID_DL_LABEL);
+    setIcon(btn, "download");
+
+    function state(name, label) {
+      btn.classList.remove("is-busy", "is-done", "is-error");
+      if (name !== "idle") btn.classList.add("is-" + name);
+      setIcon(btn, name === "idle" ? "download" : name);
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+    }
+
+    // The tile is an <a> to the post: the click mustn't open it.
+    btn.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!btn.disabled) start();
+    });
+
+    function start() {
+      btn.disabled = true;
+      state("busy", "Downloading…");
+      var settle = function (name, label) {
+        btn.disabled = false;
+        state(name, label);
+        setTimeout(function () { state("idle", GRID_DL_LABEL); }, 4000);
+      };
+      var fail = function (text) {
+        settle("error", text);
+        reelProblem("Couldn't download", p.code || "", text, btn);
+      };
+      chrome.runtime.sendMessage({ type: "downloadLink", post: { code: p.code, pk: p.pk } }, function (res) {
+        if (chrome.runtime.lastError || !res) return fail("Extension worker unavailable — reload the extension.");
+        if (!res.ok && (res.signedOut || res.needsPro)) {
+          btn.disabled = false;
+          state("idle", GRID_DL_LABEL);
+          if (res.signedOut) showSignInDialog(btn, start, { title: "Sign in to download" });
+          else showProDialog(btn, { title: "Upgrade to download", text: res.error || "Download is part of Sortcut Pro." });
+          return;
+        }
+        if (!res.ok) return fail(res.error || "Couldn't download the video.");
+        var name = reelFileName({ owner: p.owner || profileSlug(), code: p.code || "reel" });
+        saveReelVideo(res.url, name, function (why) {
+          if (why) fail(why);
+          else settle("done", "Downloaded " + name);
+        });
+      });
+    }
+
+    return btn;
+  }
+
+  if (REEL_ACTIONS) {
+    window.addEventListener("message", function (ev) {
+      if (ev.source !== window) return;
+      var d = ev.data;
+      if (!d || d.source !== "ig-sorter") return;
+      if (d.type === "reelMedia") reelMediaAnswer(d);
+      // A Free user's "off" may have gone out before the interceptor listened.
+      if (d.type === "interceptorReady" && reelState.pro === false) {
+        window.postMessage({ source: "ig-sorter-reel", type: "reelActionsOff" }, "*");
+      }
+    });
+    setInterval(reelTick, REEL_TICK_MS);
+    window.addEventListener("scroll", function () { if (reelUi) reelTick(); }, { passive: true, capture: true });
+    window.addEventListener("resize", function () { if (reelUi) reelTick(); }, { passive: true });
+    reelTick();
+  }
 })();

@@ -26,8 +26,9 @@ const DEV_HOSTS = [
   "https://sortcut-dev-audio-590854469967.s3.ap-southeast-2.amazonaws.com/*"
 ];
 
-// Anything matching one of these points at dev and must never ship.
-const DEV_MARKERS = [/api-dev/i, /execute-api/i, /sortcut-dev/i, /\bENV\s*=\s*["']dev["']/];
+// Anything matching one of these points at dev, or turns on a dev-only
+// feature, and must never ship.
+const DEV_MARKERS = [/api-dev/i, /execute-api/i, /sortcut-dev/i, /\bENV\s*=\s*["']dev["']/, /\bREEL_ACTIONS\s*=\s*true\b/];
 
 function walk(rel) {
   return fs.readdirSync(path.join(ROOT, rel), { withFileTypes: true })

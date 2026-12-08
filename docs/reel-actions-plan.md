@@ -164,15 +164,18 @@ plan (§12) covers the first three on dev.
 | Home feed | **No, v2** | Address doesn't change, several videos on screen; the hardest to keep working when Instagram changes its layout |
 | Stories, DMs, Live | Never | Out of scope; DMs are never read |
 
-**What it looks like.** A small pill of two buttons, "Transcribe" and
-"Download", at the **bottom-right corner of the current reel's video**, in our
-own tokens (`lib/tokens.css`) so it matches the transcript cards and dialogs.
-It must not cover Instagram's own controls there (the mute/sound button, and
-anything else clickable): see §9 for how. While a job runs the Transcribe
-button shows the same steps as the grid (Downloading reel…, Uploading…,
-Transcribing…); the result opens in the same transcript card (Copy text,
-Download .txt, Show original script). Download shows "Saving…" then returns to
-idle.
+**What it looks like.** Two buttons stacked at the **top-right corner of the
+current reel's video**, Transcribe on top and Download below (changed from a
+bottom-right pill, 2026-12-08), in exactly the sorted grid's tile-button look
+(the same CSS, shared): white circles, the brand gradient on hover. Icons only
+by default; the hovered (or keyboard-focused) button opens to show its name.
+Where there's hover there's no browser tooltip on top of that; on touch
+screens the name is the tooltip and the accessible label, and the targets grow
+to 40 px. The spot is checked with room for the opened name, so not even a
+hover covers Instagram's own controls; if anything clickable is there, the
+buttons move down, then left, then just outside the video (§9). While a job
+runs the Transcribe icon spins and its name shows the same steps as the grid (Downloading reel…, Uploading…, Transcribing…); the result opens in
+the same transcript card (Copy text, Download .txt, Show original script).
 
 ## 6. Only for Pro
 
@@ -442,6 +445,6 @@ Working days, one developer, including tests. Step 0 is done.
 | 4 | Audio-only download | Not in v1 (2026-12-08) |
 | 5 | Download on sorted-grid tiles | Yes, through the same per-reel lookup, one tile per click, never in bulk or ahead of time, nothing stored (2026-12-08) |
 | 6 | `video_dash_manifest` / `has_audio` in remote rules | No: built into the extension for now (2026-12-08) |
-| 7 | Button position | Video's bottom-right corner, never covering Instagram's controls such as the mute button (2026-12-08) |
+| 7 | Button position | Video's top-right corner, stacked, in the grid tile buttons' look, icons only, the name opening on hover; never covering Instagram's controls, even while hovered (2026-12-08, was bottom-right) |
 | 8 | Usage numbers by entry point | Yes: optional `source` field, backend change on dev only (2026-12-08) |
 | 9 | CLAUDE.md | Created from README's rules with the stricter wording; the grid exception covers grid Transcribe and grid Download (2026-12-08) |

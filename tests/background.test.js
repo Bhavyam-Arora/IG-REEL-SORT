@@ -1389,3 +1389,176 @@ test("after Upgrade, the watch ends after an hour, and on sign-out", async () =>
   await out.fromPopup({ type: "signOut" });
   assert.equal(out.session.upgradeStartedAt, undefined);
 });
+
+// ---- Transcribe on Instagram's own reel pages (REEL_ACTIONS, dev only) ----
+// The reel's files come with the message, from the data Instagram loaded in
+// that page. Instagram's media lookup is never called for them (rule 1).
+
+const PAGE_POST = { code: "ABC123", pk: "111", videoUrl: CDN, dashManifest: FULL_MPD, hasAudio: true };
+const lookedUp = (calls) => calls.some((u) => /instagram\.com\/api\//.test(u));
+
+async function fromReelPage(post, opts) {
+  opts = opts || {};
+  const r0 = audioRoutes(FULL_MPD);
+  if (opts.plan) r0[ME] = me(opts.plan);
+  const sw = loadWorker({ routes: r0, signedIn: opts.signedIn });
+  sw.run("POLL_FAST_MS = 1;" + (opts.off ? "" : "REEL_ACTIONS = true;"));
+  const r = await sw.send({ type: "transcribe", post, from: "reelPage" });
+  await settle();
+  return { sw, r };
+}
+
+test("reel page: with REEL_ACTIONS off, refused before anything is called", async () => {
+  const { sw, r } = await fromReelPage(PAGE_POST, { off: true });
+  assert.equal(r.ok, false);
+  assert.ok(!sw.calls.some((u) => /transcriptions|cdninstagram/.test(u)) && !lookedUp(sw.calls), sw.calls.join(", "));
+});
+
+test("reel page: the audio from the page's manifest, and no Instagram lookup", async () => {
+  const { sw, r } = await fromReelPage(PAGE_POST);
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(downloads(sw.calls), [AUDIO_LO]);
+  assert.ok(!lookedUp(sw.calls), sw.calls.join(", "));
+  assert.equal(sw.local.health[0].source, "audio");
+  assert.equal(sw.local.health[0].lookupMs, null);
+});
+
+test("reel page: no manifest, so the page's smallest video; still no lookup", async () => {
+  const { sw, r } = await fromReelPage({ code: "ABC123", pk: "111", videoUrl: CDN, dashManifest: null, hasAudio: null });
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(downloads(sw.calls), [CDN]);
+  assert.ok(!lookedUp(sw.calls), sw.calls.join(", "));
+  assert.equal(sw.local.health[0].fallback, "no manifest");
+});
+
+test("reel page: no pk is fine, nothing needs it", async () => {
+  const { sw, r } = await fromReelPage({ code: "ABC123", videoUrl: CDN, dashManifest: FULL_MPD });
+  assert.equal(r.ok, true, r.error);
+  assert.ok(!lookedUp(sw.calls));
+});
+
+test("reel page: a video link off Instagram's CDN is never fetched, and nothing is uploaded", async () => {
+  for (const videoUrl of ["https://evil.test/v.mp4", "http://scontent.cdninstagram.com/v.mp4", null]) {
+    const { sw, r } = await fromReelPage({ code: "ABC123", pk: "111", videoUrl, dashManifest: null });
+    assert.equal(r.ok, false);
+    assert.equal(r.error, "Couldn't find this reel's video in the page. Reload the page and try again.");
+    assert.ok(!sw.calls.some((u) => /evil|^http:/.test(u)) && !lookedUp(sw.calls), sw.calls.join(", "));
+    neverUploaded(sw.calls);
+  }
+});
+
+test("reel page: signed out and Free get the same answers as the grid, before any call", async () => {
+  const out = await fromReelPage(PAGE_POST, { signedIn: false });
+  assert.equal(out.r.signedOut, true);
+  const free = await fromReelPage(PAGE_POST, { plan: "none" });
+  assert.equal(free.r.needsPro, true);
+  for (const { sw } of [out, free]) assert.ok(!sw.calls.some((u) => /transcriptions|cdninstagram/.test(u)));
+});
+
+test("grid Transcribe is unchanged: still looks the reel up", async () => {
+  const { sw } = await transcribeWith(FULL_MPD);
+  assert.ok(lookedUp(sw.calls));
+});
+
+// ---- Download on sorted-grid tiles (REEL_ACTIONS, dev only) ----
+// The grid exception in CLAUDE.md rule 1: one lookup for one reel, only on
+// that tile's click, and nothing from the reply kept.
+
+const BIG = "https://scontent.cdninstagram.com/v/reel-720.mp4";
+const SMALL = "https://scontent.cdninstagram.com/v/reel-360.mp4";
+
+function gridRoutes(plan, versions) {
+  return {
+    [ME]: me(plan || "pro_monthly"),
+    "/api/v1/media/111/info/": () => res(200, { body: { items: [{
+      user: { username: "demo.creator" },
+      video_versions: versions || [
+        { url: SMALL, width: 360, height: 640 },
+        { url: BIG, width: 720, height: 1280 },
+        { url: "https://scontent.cdninstagram.com/v/unmeasured.mp4" }
+      ],
+      video_dash_manifest: FULL_MPD
+    }] } })
+  };
+}
+
+async function gridLink(opts) {
+  opts = opts || {};
+  const sw = loadWorker({ routes: gridRoutes(opts.plan, opts.versions), signedIn: opts.signedIn });
+  if (!opts.off) sw.run("REEL_ACTIONS = true;");
+  const before = JSON.stringify([sw.local, sw.session]);
+  const r = await sw.send({ type: "downloadLink", post: opts.post || { code: "ABC123", pk: "111" } });
+  return { sw, r, before };
+}
+
+test("grid Download: one lookup, the largest rendition's link back, nothing downloaded or sent to Sortcut", async () => {
+  const { sw, r } = await gridLink();
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.url, BIG);
+  assert.equal(sw.calls.filter((u) => /\/api\/v1\/media\/111\/info\//.test(u)).length, 1);
+  assert.ok(!sw.calls.some((u) => /cdninstagram|transcriptions|bucket/.test(u)), sw.calls.join(", "));
+});
+
+test("grid Download: nothing from the reply is kept, in storage or the logs", async () => {
+  const { sw, r } = await gridLink();
+  assert.equal(r.ok, true, r.error);
+  const kept = JSON.stringify([sw.local, sw.session, sw.logs, sw.warnings]);
+  assert.ok(!/reel-720|reel-360|demo\.creator|MPD/.test(kept), kept);
+  assert.equal(sw.local.health, undefined, "no health entry");
+});
+
+test("grid Download: two clicks, two fresh lookups (nothing cached)", async () => {
+  const sw = loadWorker({ routes: gridRoutes() });
+  sw.run("REEL_ACTIONS = true;");
+  await sw.send({ type: "downloadLink", post: { code: "ABC123", pk: "111" } });
+  await sw.send({ type: "downloadLink", post: { code: "ABC123", pk: "111" } });
+  assert.equal(sw.calls.filter((u) => /\/api\/v1\/media\//.test(u)).length, 2);
+});
+
+test("grid Download: signed out and Free are refused before any lookup", async () => {
+  const out = await gridLink({ signedIn: false });
+  assert.equal(out.r.ok, false);
+  assert.equal(out.r.signedOut, true);
+  const free = await gridLink({ plan: "none" });
+  assert.equal(free.r.ok, false);
+  assert.equal(free.r.needsPro, true);
+  assert.equal(free.r.error, "Download is part of Sortcut Pro.");
+  for (const { sw } of [out, free]) assert.ok(!sw.calls.some((u) => /instagram\.com\/api\//.test(u)), sw.calls.join(", "));
+});
+
+test("grid Download: with REEL_ACTIONS off (prod), refused and nothing called", async () => {
+  const { sw, r } = await gridLink({ off: true });
+  assert.equal(r.ok, false);
+  assert.deepEqual(sw.calls, []);
+});
+
+test("grid Download: no video, a link off Instagram's CDN, no pk: clear errors", async () => {
+  const photo = await gridLink({ versions: [] });
+  assert.equal(photo.r.error, "No video on this post (ABC123). Photo posts and carousels can't be downloaded.");
+  const off = await gridLink({ versions: [{ url: "https://evil.test/v.mp4", width: 720, height: 1280 }] });
+  assert.equal(off.r.ok, false);
+  assert.match(off.r.error, /didn't return a video link/);
+  const noPk = await gridLink({ post: { code: "ABC123", pk: null } });
+  assert.equal(noPk.r.error, "No media id for this post. Re-run the sort and try again.");
+});
+
+test("grid Download: the lookup's refusals keep their wording", async () => {
+  const sw = loadWorker({ routes: Object.assign(gridRoutes(), { "/api/v1/media/111/info/": () => res(429) }) });
+  sw.run("REEL_ACTIONS = true;");
+  const r = await sw.send({ type: "downloadLink", post: { code: "ABC123", pk: "111" } });
+  assert.equal(r.error, "Instagram is rate limiting. Wait a minute and try again.");
+});
+
+test("grid Transcribe still fetches the smallest rendition, not the largest", async () => {
+  // No manifest, so Transcribe falls back to a video file.
+  const r0 = routes(() => res(200, { buffer: { byteLength: 1000 } }));
+  r0["/api/v1/media/111/info/"] = () => res(200, { body: { items: [{ video_versions: [
+    { url: SMALL, width: 360, height: 640 }, { url: BIG, width: 720, height: 1280 }
+  ] }] } });
+  r0[SMALL] = () => res(200, { buffer: { byteLength: 1000 } });
+  const sw = loadWorker({ routes: r0 });
+  sw.run("POLL_FAST_MS = 1;");
+  const r = await sw.send({ type: "transcribe", post: POST });
+  assert.equal(r.ok, true, r.error);
+  assert.ok(sw.calls.includes(SMALL) && !sw.calls.includes(BIG), sw.calls.join(", "));
+});

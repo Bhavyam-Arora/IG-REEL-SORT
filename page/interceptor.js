@@ -211,10 +211,98 @@
     notePrivacy(jsonValues(text));
   }
 
+  // ---- Reel memory (Transcribe and Download on reel pages, dev only) ----
+  // Off unless content.js turned it on when injecting this script (the
+  // REEL_ACTIONS build switch); it turns it off again for anyone not on Pro.
+  // While on, every response the hooks already read, and the JSON Instagram
+  // embedded in the page, is searched for reels' playable files, kept in this
+  // tab's memory only (at most REEL_MEMORY_MAX, oldest dropped) and handed to
+  // content.js when it asks for one reel. Nothing is fetched here, and nothing
+  // leaves the tab until the user clicks a button.
+  var reelActions = (function () {
+    try {
+      var el = document.currentScript;
+      return !!(el && el.getAttribute && el.getAttribute("data-sortcut-reel-actions") === "on");
+    } catch (e) {
+      return false;
+    }
+  })();
+  var REEL_MEMORY_MAX = 200;
+  var reelMemory = {};
+  var reelOrder = [];
+  var embeddedRead = typeof WeakSet === "function" ? new WeakSet() : null;
+
+  // A newer sighting wins (its links are fresher); anything it lacks is kept
+  // from the older one.
+  function rememberReel(m) {
+    var old = reelMemory[m.code];
+    if (old) {
+      ["pk", "owner", "dashManifest", "hasAudio", "durationSec"].forEach(function (k) {
+        if (m[k] === null || m[k] === undefined) m[k] = old[k];
+      });
+      reelOrder.splice(reelOrder.indexOf(m.code), 1);
+    }
+    reelMemory[m.code] = m;
+    reelOrder.push(m.code);
+    while (reelOrder.length > REEL_MEMORY_MAX) delete reelMemory[reelOrder.shift()];
+  }
+
+  function noteReelMedia(values, code) {
+    var lib = window.__IG_SORTER_REELS__;
+    if (!reelActions || !lib || !lib.findReelMedia) return;
+    try {
+      for (var i = 0; i < values.length; i++) {
+        var found = lib.findReelMedia(values[i], code || null);
+        for (var j = 0; j < found.length; j++) rememberReel(found[j]);
+      }
+    } catch (e) {}
+  }
+
+  // Instagram's JSON embedded in the page on a direct load. Read on demand,
+  // only the blocks that mention the reel asked for, each block once.
+  function readEmbedded(code) {
+    var r = rules();
+    if (!r || typeof document === "undefined" || !document.querySelectorAll) return;
+    var blocks = document.querySelectorAll('script[type="application/json"]');
+    for (var i = 0; i < blocks.length; i++) {
+      var b = blocks[i];
+      if (embeddedRead && embeddedRead.has(b)) continue;
+      var text = b.textContent || "";
+      if (text.indexOf(code) === -1 || text.length > r.responses.maxBodyChars) continue;
+      if (embeddedRead) embeddedRead.add(b);
+      noteReelMedia(jsonValues(text), null);
+    }
+  }
+
+  function reelMediaFor(code) {
+    if (!reelMemory[code]) readEmbedded(code);
+    var m = reelMemory[code];
+    return m ? JSON.parse(JSON.stringify(m)) : null;
+  }
+
+  window.addEventListener("message", function (ev) {
+    if (ev.source !== window) return;
+    var d = ev.data;
+    if (!d || d.source !== "ig-sorter-reel") return;
+    if (d.type === "reelActionsOff") {
+      reelActions = false;
+      reelMemory = {};
+      reelOrder = [];
+      return;
+    }
+    if (d.type === "reelMediaRequest" && reelActions && typeof d.code === "string") {
+      window.postMessage(
+        { source: "ig-sorter", type: "reelMedia", id: d.id, code: d.code, media: reelMediaFor(d.code) },
+        "*"
+      );
+    }
+  });
+
   function handleValues(values) {
     var lib = window.__IG_SORTER_REELS__;
     if (typeof window.__IG_SORTER_EXTRACT__ !== "function" || !lib) return;
     window.__IG_SORTER_RESPONSES__++;
+    noteReelMedia(values, null);
 
     // Whose reels count is decided per response, from the page it landed on.
     // Off a profile's Reels tab nothing is collected at all.

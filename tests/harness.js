@@ -64,8 +64,14 @@ function loadPage(href, opts) {
 
   const rules = opts.rules === undefined ? bundledRules() : opts.rules;
   const currentScript = {
-    getAttribute: (name) => (name === "data-sortcut-rules" && rules !== null ? JSON.stringify(rules) : null)
+    getAttribute: (name) => {
+      if (name === "data-sortcut-rules") return rules !== null ? JSON.stringify(rules) : null;
+      if (name === "data-sortcut-reel-actions") return opts.reelActions ? "on" : null;
+      return null;
+    }
   };
+  // Instagram's embedded JSON blocks: opts.embedded is a list of their texts.
+  const embedded = (opts.embedded || []).map((text) => ({ textContent: text }));
 
   function XMLHttpRequest() {}
   XMLHttpRequest.prototype.open = function () {};
@@ -115,7 +121,11 @@ function loadPage(href, opts) {
       setItem: (k, v) => (session[k] = String(v)),
       removeItem: (k) => delete session[k]
     },
-    document: { body: { scrollHeight: 1000 }, currentScript },
+    document: {
+      body: { scrollHeight: 1000 },
+      currentScript,
+      querySelectorAll: (sel) => (sel === 'script[type="application/json"]' ? embedded : [])
+    },
     scrolls: 0,
     scrollTo(x, y) {
       if (y === 0) return; // back to the top at the end of a run

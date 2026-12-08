@@ -2,7 +2,8 @@
 // for the Chrome Web Store from the repo as it is (the prod build).
 //
 // Refuses if anything in the build points at dev (api-dev, execute-api, the
-// sortcut-dev bucket, ENV = "dev") or the prod API/hosts are missing. Drops the
+// sortcut-dev bucket, ENV = "dev"), has a dev-only feature switch on
+// (REEL_ACTIONS), or the prod API/hosts are missing. Drops the
 // manifest "key" from the zip only: the Web Store rejects it, and the repo
 // keeps it so unpacked copies keep the pinned extension ID.
 
@@ -32,6 +33,10 @@ const manifest = JSON.parse(fs.readFileSync(path.join(STAGE, "manifest.json"), "
 const config = fs.readFileSync(path.join(STAGE, "lib/config.js"), "utf8");
 if ("key" in manifest) refuse('manifest still has "key"');
 if (!config.includes('var API_BASE = "' + PROD_API + '";')) refuse("lib/config.js API_BASE is not " + PROD_API);
+if (!config.includes("var REEL_ACTIONS = false;")) refuse("lib/config.js REEL_ACTIONS is not false (dev-only feature)");
+if (!fs.readFileSync(path.join(STAGE, "content.js"), "utf8").includes("var REEL_ACTIONS = false;")) {
+  refuse("content.js REEL_ACTIONS is not false (dev-only feature)");
+}
 for (const h of PROD_HOSTS) {
   if (!manifest.host_permissions.includes(h)) refuse("manifest host_permissions lacks " + h);
 }
